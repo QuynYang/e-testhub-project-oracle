@@ -14,7 +14,6 @@ function parseMetadata(meta) {
   return sanitizeForJson(meta);
 }
 
-/** Đảm bảo không gửi object có vòng tham chiếu / Lob ra JSON. */
 function sanitizeForJson(value) {
   if (value === null || value === undefined) return value;
   if (typeof value !== "object") return value;

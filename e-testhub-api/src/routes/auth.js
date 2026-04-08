@@ -2,10 +2,11 @@ const router = require("express").Router();
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const oracledb = require("oracledb");
-const { execute, transaction } = require("../db/oracle");
+const { execute, transaction, withDedicatedConnection } = require("../db/oracle");
 const { authenticate } = require("../middlewares/auth");
+const { rememberStudentOraclePassword } = require("../services/studentOracleSession");
+const { isStudentRole } = require("../db/studentContext");
 
-/** Oracle trả object với tên cột thường là UPPERCASE — gom về dạng thường dùng trong code. */
 function mapUserRowFromOracle(row) {
   if (!row) return null;
   const pick = (a, b) => (a !== undefined && a !== null ? a : b);
@@ -17,10 +18,10 @@ function mapUserRowFromOracle(row) {
     last_name: pick(row.last_name, row.LAST_NAME),
     role: pick(row.role, row.ROLE),
     is_active: pick(row.is_active, row.IS_ACTIVE),
+    db_username: pick(row.db_username, row.DB_USERNAME),
   };
 }
 
-/** bcrypt hash bắt đầu bằng $2a$ / $2b$ / $2y$; dữ liệu seed SQL thường là plain text. */
 async function verifyPassword(plain, stored) {
   if (stored === undefined || stored === null || stored === "") {
     return false;
@@ -187,7 +188,7 @@ router.post("/login", async (req, res, next) => {
     }
 
     const found = await execute(
-      `SELECT id, email, password, first_name, last_name, role, is_active
+      `SELECT id, email, password, first_name, last_name, role, is_active, db_username
        FROM users WHERE LOWER(email) = LOWER(:email)`,
       { email }
     );
@@ -201,7 +202,37 @@ router.post("/login", async (req, res, next) => {
     const ok = await verifyPassword(password, user.password); 
     if (!ok) return res.status(401).json({ message: "Mật khẩu không đúng" });
 
-    const token = jwt.sign({ sub: user.id, role: user.role }, process.env.JWT_SECRET, { expiresIn: "12h" });
+    let dbUsername;
+    if (isStudentRole(user.role)) {
+      const raw = user.db_username != null ? String(user.db_username).trim() : "";
+      if (!raw) {
+        return res.status(403).json({
+          message: "Tài khoản sinh viên chưa gán db_username (user Oracle). Liên hệ quản trị.",
+        });
+      }
+      dbUsername = raw;
+      const skipVerify = String(process.env.ORACLE_SKIP_STUDENT_CONN_VERIFY || "").toLowerCase() === "1";
+      if (!skipVerify) {
+        try {
+          await withDedicatedConnection(dbUsername, password, async (conn) => {
+            await conn.execute("SELECT 1 FROM dual");
+          });
+        } catch (e) {
+          console.warn("[login] Oracle student connection failed:", e.message || e);
+          return res.status(401).json({
+            message:
+              "Không đăng nhập được Oracle bằng user sinh viên. Dùng cùng mật khẩu với user Oracle (CREATE USER ... IDENTIFIED BY ...) hoặc kiểm tra db_username.",
+          });
+        }
+      }
+      rememberStudentOraclePassword(user.id, password);
+    }
+
+    const token = jwt.sign(
+      { sub: user.id, role: user.role, dbUsername: dbUsername || undefined },
+      process.env.JWT_SECRET,
+      { expiresIn: "12h" }
+    );
 
     return res.json({
       token,

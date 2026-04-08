@@ -1,6 +1,13 @@
 const oracledb = require("oracledb");
 const { execute, transaction } = require("../db/oracle");
+const { runAsStudent, transactionAsStudent, isStudentRole } = require("../db/studentContext");
+const { oracleSimpleIdent } = require("../utils/oracleIdent");
 const { parsePositiveInt } = require("../utils/ids");
+
+const STUDENT_SCORES_VIEW = oracleSimpleIdent(
+  process.env.ORACLE_STUDENT_VIEW_SCORES,
+  "VIEW_STUDENT_SCORES"
+);
 
 const isValidId = (value) => parsePositiveInt(value).ok;
 
@@ -191,9 +198,73 @@ async function fetchExamResult(id) {
   return base;
 }
 
+async function fetchExamResultAsStudent(id, conn) {
+  const exec = (sql, binds, opts) => conn.execute(sql, binds, opts);
+  const r = await exec(
+    `SELECT id, student_id, exam_id, attempt_number, exam_date, submitted_at, duration_minutes,
+            accuracy, score_earned, score_total, score_percentage,
+            total_questions, total_correct, total_incorrect, total_skipped,
+            notes, created_at
+     FROM ${STUDENT_SCORES_VIEW} WHERE id = :id`,
+    { id }
+  );
+  const base = mapExamResult(r.rows && r.rows[0]);
+  if (!base) return null;
+
+  const det = await exec(
+    `SELECT question_id, question_number, selected_option, correct_option, is_correct, score, max_score
+     FROM exam_result_details WHERE result_id = :id ORDER BY question_number`,
+    { id }
+  );
+
+  base.questionResults = (det.rows || []).map((d) => ({
+    questionId: d.question_id,
+    questionNumber: d.question_number,
+    selectedOption: d.selected_option,
+    correctOption: d.correct_option,
+    isCorrect: Number(d.is_correct) === 1,
+    score: d.score,
+    maxScore: d.max_score,
+  }));
+
+  return base;
+}
+
 exports.list = async (req, res, next) => {
   try {
     const { examId, studentId } = req.query;
+
+    if (isStudentRole(req.user?.role)) {
+      if (!studentId) {
+        return res.status(400).json({ message: "Thiếu studentId (bắt buộc với sinh viên)" });
+      }
+      const ps = parsePositiveInt(studentId);
+      if (!ps.ok) return res.status(400).json({ message: "Invalid studentId" });
+      if (ps.value !== Number(req.user.sub)) {
+        return res.status(403).json({ message: "Forbidden" });
+      }
+      const binds = {};
+      let where = "1=1";
+      if (examId) {
+        const pe = parsePositiveInt(examId);
+        if (!pe.ok) return res.status(400).json({ message: "Invalid examId" });
+        where += " AND exam_id = :examId";
+        binds.examId = pe.value;
+      }
+      const out = await runAsStudent(req, async (conn) => {
+        const r = await conn.execute(
+          `SELECT id FROM ${STUDENT_SCORES_VIEW} WHERE ${where} ORDER BY created_at DESC`,
+          binds
+        );
+        const rows = [];
+        for (const row of r.rows || []) {
+          rows.push(await fetchExamResultAsStudent(row.id, conn));
+        }
+        return rows;
+      });
+      return res.json(out);
+    }
+
     const binds = {};
     let where = "1=1";
     if (examId) {
@@ -217,6 +288,7 @@ exports.list = async (req, res, next) => {
     for (const row of r.rows || []) out.push(await fetchExamResult(row.id));
     res.json(out);
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ message: error.message });
     next(error);
   }
 };
@@ -225,10 +297,20 @@ exports.getById = async (req, res, next) => {
   try {
     const p = parsePositiveInt(req.params.id);
     if (!p.ok) return res.status(400).json({ message: "Invalid id" });
+
+    if (isStudentRole(req.user?.role)) {
+      const result = await runAsStudent(req, async (conn) =>
+        fetchExamResultAsStudent(p.value, conn)
+      );
+      if (!result) return res.status(404).json({ message: "Not found" });
+      return res.json(result);
+    }
+
     const result = await fetchExamResult(p.value);
     if (!result) return res.status(404).json({ message: "Not found" });
     res.json(result);
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ message: error.message });
     next(error);
   }
 };
@@ -237,6 +319,24 @@ exports.getByStudentId = async (req, res, next) => {
   try {
     const p = parsePositiveInt(req.params.studentId);
     if (!p.ok) return res.status(400).json({ message: "Invalid studentId" });
+
+    if (isStudentRole(req.user?.role)) {
+      if (p.value !== Number(req.user.sub)) {
+        return res.status(403).json({ message: "Forbidden" });
+      }
+      const out = await runAsStudent(req, async (conn) => {
+        const r = await conn.execute(
+          `SELECT id FROM ${STUDENT_SCORES_VIEW} ORDER BY created_at DESC`
+        );
+        const rows = [];
+        for (const row of r.rows || []) {
+          rows.push(await fetchExamResultAsStudent(row.id, conn));
+        }
+        return rows;
+      });
+      return res.json(out);
+    }
+
     const r = await execute(
       `SELECT id FROM exam_results WHERE student_id = :sid ORDER BY created_at DESC`,
       { sid: p.value }
@@ -245,6 +345,7 @@ exports.getByStudentId = async (req, res, next) => {
     for (const row of r.rows || []) out.push(await fetchExamResult(row.id));
     res.json(out);
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ message: error.message });
     next(error);
   }
 };
@@ -254,22 +355,37 @@ exports.getDetail = async (req, res, next) => {
     const p = parsePositiveInt(req.params.id);
     if (!p.ok) return res.status(400).json({ message: "Invalid id" });
 
-    const result = await fetchExamResult(p.value);
-    if (!result) return res.status(404).json({ message: "Not found" });
-
-    const [exam, student] = await Promise.all([
-      execute(
+    let result;
+    let examRow;
+    if (isStudentRole(req.user?.role)) {
+      const scoped = await runAsStudent(req, async (conn) => {
+        const resRow = await fetchExamResultAsStudent(p.value, conn);
+        if (!resRow) return null;
+        const exam = await conn.execute(
+          `SELECT id, title, description, duration, open_at, close_at, passing_score
+           FROM exams WHERE id = :id`,
+          { id: resRow.examId }
+        );
+        return { result: resRow, exam: exam.rows && exam.rows[0] };
+      });
+      if (!scoped) return res.status(404).json({ message: "Not found" });
+      result = scoped.result;
+      examRow = scoped.exam;
+    } else {
+      result = await fetchExamResult(p.value);
+      if (!result) return res.status(404).json({ message: "Not found" });
+      const exam = await execute(
         `SELECT id, title, description, duration, open_at, close_at, passing_score
          FROM exams WHERE id = :id`,
         { id: result.examId }
-      ),
-      execute(
-        `SELECT id, email, first_name, last_name FROM users WHERE id = :id`,
-        { id: result.studentId }
-      ),
-    ]);
+      );
+      examRow = exam.rows && exam.rows[0];
+    }
 
-    const examRow = exam.rows && exam.rows[0];
+    const student = await execute(
+      `SELECT id, email, first_name, last_name FROM users WHERE id = :id`,
+      { id: result.studentId }
+    );
     const studentRow = student.rows && student.rows[0];
 
     res.json({
@@ -303,12 +419,16 @@ exports.getDetail = async (req, res, next) => {
       },
     });
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ message: error.message });
     next(error);
   }
 };
 
 exports.getByExamId = async (req, res, next) => {
   try {
+    if (isStudentRole(req.user?.role)) {
+      return res.status(403).json({ message: "Forbidden" });
+    }
     const p = parsePositiveInt(req.params.examId);
     if (!p.ok) return res.status(400).json({ message: "Invalid examId" });
     const r = await execute(
@@ -360,63 +480,77 @@ exports.create = async (req, res, next) => {
     const normalizedAccuracy = normalizeAccuracy(accuracy, normalizedTotals);
     const normalizedQuestionResults = normalizeQuestionResults(questionResults);
 
+    if (isStudentRole(req.user?.role) && sp.value !== Number(req.user.sub)) {
+      return res.status(403).json({ message: "Forbidden" });
+    }
+
     const newId = { id: 0 };
-    try {
-      await transaction(async (conn) => {
-        const ins = await conn.execute(
-          `INSERT INTO exam_results (
-              student_id, exam_id, attempt_number, exam_date, submitted_at, duration_minutes,
-              accuracy, score_earned, score_total, score_percentage,
-              total_questions, total_correct, total_incorrect, total_skipped,
-              notes
+    const runInsert = async (conn) => {
+      const ins = await conn.execute(
+        `INSERT INTO exam_results (
+            student_id, exam_id, attempt_number, exam_date, submitted_at, duration_minutes,
+            accuracy, score_earned, score_total, score_percentage,
+            total_questions, total_correct, total_incorrect, total_skipped,
+            notes
+          ) VALUES (
+            :student_id, :exam_id, :attempt_number, :exam_date, :submitted_at, :duration_minutes,
+            :accuracy, :score_earned, :score_total, :score_percentage,
+            :total_questions, :total_correct, :total_incorrect, :total_skipped,
+            :notes
+          )
+          RETURNING id INTO :out_id`,
+        {
+          student_id: sp.value,
+          exam_id: ep.value,
+          attempt_number: attemptNumber ?? 1,
+          exam_date: new Date(examDate),
+          submitted_at: new Date(submittedAt),
+          duration_minutes: duration,
+          accuracy: normalizedAccuracy,
+          score_earned: normalizedScore.earned,
+          score_total: normalizedScore.total,
+          score_percentage: normalizedScore.percentage,
+          total_questions: normalizedTotals.totalQuestions,
+          total_correct: normalizedTotals.correct,
+          total_incorrect: normalizedTotals.incorrect,
+          total_skipped: normalizedTotals.skipped,
+          notes: notes || null,
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
+        }
+      );
+      newId.id = Number(ins.outBinds.out_id);
+
+      for (const qr of normalizedQuestionResults) {
+        await conn.execute(
+          `INSERT INTO exam_result_details (
+              result_id, question_id, question_number, selected_option, correct_option, is_correct, score, max_score
             ) VALUES (
-              :student_id, :exam_id, :attempt_number, :exam_date, :submitted_at, :duration_minutes,
-              :accuracy, :score_earned, :score_total, :score_percentage,
-              :total_questions, :total_correct, :total_incorrect, :total_skipped,
-              :notes
-            )
-            RETURNING id INTO :out_id`,
+              :result_id, :question_id, :question_number, :selected_option, :correct_option, :is_correct, :score, :max_score
+            )`,
           {
-            student_id: sp.value,
-            exam_id: ep.value,
-            attempt_number: attemptNumber ?? 1,
-            exam_date: new Date(examDate),
-            submitted_at: new Date(submittedAt),
-            duration_minutes: duration,
-            accuracy: normalizedAccuracy,
-            score_earned: normalizedScore.earned,
-            score_total: normalizedScore.total,
-            score_percentage: normalizedScore.percentage,
-            total_questions: normalizedTotals.totalQuestions,
-            total_correct: normalizedTotals.correct,
-            total_incorrect: normalizedTotals.incorrect,
-            total_skipped: normalizedTotals.skipped,
-            notes: notes || null,
-            out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
+            result_id: newId.id,
+            question_id: qr.questionId || null,
+            question_number: qr.questionNumber,
+            selected_option: qr.selectedOption || null,
+            correct_option: qr.correctOption || null,
+            is_correct: qr.isCorrect ? 1 : 0,
+            score: qr.score ?? null,
+            max_score: qr.maxScore ?? null,
           }
         );
-        newId.id = Number(ins.outBinds.out_id);
+      }
+    };
 
-        for (const qr of normalizedQuestionResults) {
-          await conn.execute(
-            `INSERT INTO exam_result_details (
-                result_id, question_id, question_number, selected_option, correct_option, is_correct, score, max_score
-              ) VALUES (
-                :result_id, :question_id, :question_number, :selected_option, :correct_option, :is_correct, :score, :max_score
-              )`,
-            {
-              result_id: newId.id,
-              question_id: qr.questionId || null,
-              question_number: qr.questionNumber,
-              selected_option: qr.selectedOption || null,
-              correct_option: qr.correctOption || null,
-              is_correct: qr.isCorrect ? 1 : 0,
-              score: qr.score ?? null,
-              max_score: qr.maxScore ?? null,
-            }
-          );
-        }
-      });
+    try {
+      if (isStudentRole(req.user?.role)) {
+        await transactionAsStudent(req, runInsert);
+        const created = await runAsStudent(req, async (conn) =>
+          fetchExamResultAsStudent(newId.id, conn)
+        );
+        return res.status(201).json(created);
+      }
+
+      await transaction(runInsert);
     } catch (e) {
       if (e.errorNum === 1) {
         return res.status(409).json({ message: "Exam result already exists for this attempt" });

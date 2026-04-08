@@ -1,7 +1,10 @@
 const express = require("express");
 const controller = require("../controllers/examResult.controller");
+const { authenticate } = require("../middlewares/auth");
 
 const router = express.Router();
+
+router.use(authenticate);
 
 router.get("/", controller.list);
 router.get("/student/:studentId", controller.getByStudentId);

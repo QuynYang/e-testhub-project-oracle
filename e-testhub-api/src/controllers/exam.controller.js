@@ -35,7 +35,6 @@ async function fetchExam(id) {
     description: row.description,
     classIds,
     
-    // GIẢ LẬP POPULATE ĐỂ FRONTEND FILTER KỲ THI KHÔNG BỊ LỖI
     teacherId: row.teacher_id ? {
         _id: row.teacher_id,
         firstName: row.first_name,

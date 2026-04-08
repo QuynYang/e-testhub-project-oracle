@@ -3,7 +3,6 @@ const { sanitizeBinds } = require("../utils/oracleBinds");
 
 let pool;
 
-/** Oracle trả tên cột UPPERCASE; code dùng snake_case chữ thường. */
 function normalizeRowKeys(row) {
   if (row === null || row === undefined) return row;
   if (typeof row !== "object") return row;
@@ -167,6 +166,59 @@ async function transaction(fn) {
   });
 }
 
+/**
+ * Kết nối độc lập (không lấy từ pool app) — dùng cho user Oracle của sinh viên / tài khoản chuyên biệt.
+ * Gọi initPool() trước để áp dụng cấu hình global của oracledb (OUT_FORMAT_OBJECT, fetchAsString, ...).
+ */
+async function withDedicatedConnection(user, password, fn) {
+  await initPool();
+  const connectString = getConnectString();
+  let conn;
+  try {
+    conn = await oracledb.getConnection({ user, password, connectString });
+    const wrapped = wrapConnection(conn);
+    return await fn(wrapped);
+  } finally {
+    if (conn) {
+      try {
+        await conn.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function withDedicatedTransaction(user, password, fn) {
+  await initPool();
+  const connectString = getConnectString();
+  let conn;
+  try {
+    conn = await oracledb.getConnection({ user, password, connectString });
+    const wrapped = wrapConnection(conn);
+    try {
+      const result = await fn(wrapped);
+      await conn.commit();
+      return result;
+    } catch (e) {
+      try {
+        await conn.rollback();
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  } finally {
+    if (conn) {
+      try {
+        await conn.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 module.exports = {
   initPool,
   closePool,
@@ -174,4 +226,6 @@ module.exports = {
   executeMany,
   transaction,
   withConnection,
+  withDedicatedConnection,
+  withDedicatedTransaction,
 };

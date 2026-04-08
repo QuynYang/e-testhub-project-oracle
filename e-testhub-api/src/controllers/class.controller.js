@@ -3,7 +3,6 @@ const { execute, transaction } = require("../db/oracle");
 const { parsePositiveInt, parsePositiveIntList } = require("../utils/ids");
 
 async function fetchClass(id) {
-  // Thay đổi: Dùng LEFT JOIN để lấy luôn tên Giáo viên và tên Khóa học
   const r = await execute(
     `SELECT c.id, c.class_code, c.name, c.teacher_id, c.course_id, c.academic_year, c.created_at,
             u.first_name, u.last_name, u.email,
@@ -29,7 +28,6 @@ async function fetchClass(id) {
     name: row.name,
     classCode: row.class_code,
     
-    // MÔ PHỎNG POPULATE FULL CHO GIÁO VIÊN
     teacherId: row.teacher_id ? { 
       _id: row.teacher_id,
       firstName: row.first_name,
@@ -38,7 +36,6 @@ async function fetchClass(id) {
       email: row.email
     } : null, 
     
-    // MÔ PHỎNG POPULATE FULL CHO KHÓA HỌC
     courseId: row.course_id ? { 
       _id: row.course_id,
       courseCode: row.c_code,
